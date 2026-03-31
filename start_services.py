@@ -1,9 +1,10 @@
 """
 Launcher — starts all three A2A agent microservices in subprocesses,
-then runs the orchestrator in the foreground.
+then runs either the CLI orchestrator or the web server in the foreground.
 
 Usage:
-    python start_services.py
+    python start_services.py           # CLI mode (default)
+    python start_services.py --web     # Web UI at http://localhost:8000
 
 Press Ctrl+C to stop everything.
 """
@@ -29,13 +30,16 @@ def start_service(name: str, script: Path, port: int) -> subprocess.Popen:
         [sys.executable, str(script)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        cwd=str(script.parent),  # set cwd so relative 'adapters' import resolves
     )
     return proc
 
 
 def main():
+    web_mode = "--web" in sys.argv
+
     procs = []
-    print("\n── Starting A2A agent services ──")
+    print("\n-- Starting A2A agent services --")
     for name, script, port in SERVICES:
         proc = start_service(name, script, port)
         procs.append((name, proc))
@@ -63,9 +67,13 @@ def main():
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
-    # Run orchestrator in foreground
-    orchestrator = Path(__file__).parent / "orchestrator" / "agent.py"
-    subprocess.run([sys.executable, str(orchestrator)])
+    if web_mode:
+        print("Starting web UI at http://localhost:8000 ...\n")
+        entrypoint = BASE / "web" / "server.py"
+    else:
+        entrypoint = BASE / "orchestrator" / "agent.py"
+
+    subprocess.run([sys.executable, str(entrypoint)])
 
     for _, proc in procs:
         proc.terminate()

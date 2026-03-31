@@ -9,6 +9,9 @@ env/
 # Temporary output (diagrams, reports)
 tmp/
 
+# Generated itinerary exports
+exports/
+
 # Python
 __pycache__/
 *.py[cod]

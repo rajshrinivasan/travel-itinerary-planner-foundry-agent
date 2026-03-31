@@ -14,6 +14,8 @@ from openai import AzureOpenAI
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from dotenv import load_dotenv
 
+from adapters import get_adapter
+
 load_dotenv(Path(__file__).parent.parent.parent / ".env")
 
 app = FastAPI(title="Activities Agent")
@@ -28,13 +30,16 @@ token_provider = get_bearer_token_provider(
 )
 
 
-def get_openai_client() -> AzureOpenAI:
-    endpoint = PROJECT_ENDPOINT.rstrip("/")
+def _openai_client() -> AzureOpenAI:
+    base_endpoint = PROJECT_ENDPOINT.split("/api/")[0]
     return AzureOpenAI(
-        azure_endpoint=endpoint,
+        azure_endpoint=base_endpoint,
         azure_ad_token_provider=token_provider,
         api_version="2025-01-01-preview",
     )
+
+
+adapter = get_adapter(_openai_client(), MODEL_DEPLOYMENT_NAME, SYSTEM_PROMPT)
 
 
 class TextPart(BaseModel):
@@ -73,7 +78,7 @@ AGENT_CARD = {
             "name": "Recommend Activities",
             "description": "Returns a day-by-day activity plan with costs and booking tips.",
             "inputModes": ["text"],
-            "outputModes": ["text"],
+            "outputModes": ["application/json"],
         }
     ],
 }
@@ -87,17 +92,7 @@ async def agent_card():
 @app.post("/tasks/send", response_model=TaskResponse)
 async def send_task(task: TaskRequest):
     user_text = " ".join(p.text for p in task.message.parts if p.type == "text")
-
-    client = get_openai_client()
-    response = client.chat.completions.create(
-        model=MODEL_DEPLOYMENT_NAME,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_text},
-        ],
-    )
-    reply = response.choices[0].message.content
-
+    reply = adapter.search(user_text)
     return TaskResponse(
         id=task.id,
         status="completed",

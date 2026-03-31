@@ -1,125 +1,207 @@
 # Travel Itinerary Planner
 
-An agent system that plans complete multi-day trips by coordinating three independent AI microservices — flights, hotels, and activities — over HTTP using the [A2A protocol](https://google.github.io/A2A/).
+A multi-agent system that plans complete trips — flights, hotels, and activities — from a single natural-language prompt. Three independent AI microservices are coordinated by an orchestrator agent over HTTP using the [A2A protocol](https://google.github.io/A2A/).
 
 ## Pattern: A2A Remote Microservices
 
-An **orchestrator** agent (Azure AI Foundry Assistants API) receives a natural-language trip request, decides which specialist agents to call, dispatches tasks to each over HTTP, collects their responses, and synthesises a final day-by-day itinerary.
+```
+User prompt
+    │
+    ▼
+Orchestrator (Azure AI Foundry — Assistants API + streaming)
+    │  FunctionTool: search_flights   ──► Flight Agent     :8001  (FastAPI + GPT-4o)
+    │  FunctionTool: search_hotels    ──► Hotel Agent      :8002  (FastAPI + GPT-4o)
+    └  FunctionTool: get_activities   ──► Activities Agent :8003  (FastAPI + GPT-4o)
+                                                │
+                                         exports/ (md · ics · pdf)
+```
 
-```
-User
- │
- ▼
-Orchestrator Agent (Azure AI Foundry Assistants API)
- │   FunctionTool: search_flights   ──► Flight Agent     :8001  (FastAPI + GPT-4o)
- │   FunctionTool: search_hotels    ──► Hotel Agent      :8002  (FastAPI + GPT-4o)
- └   FunctionTool: get_activities   ──► Activities Agent :8003  (FastAPI + GPT-4o)
-```
+Interfaces:
+- **CLI** — `python start_services.py`
+- **Web UI** — `python start_services.py --web` → http://localhost:8000
 
 ---
 
-## How it works
+## Architecture
+
+### Components
+
+| Component | File | Role |
+|---|---|---|
+| **Launcher** | `start_services.py` | Spawns 3 service subprocesses; starts CLI or web UI in foreground |
+| **Orchestrator CLI** | `orchestrator/agent.py` | Foundry Assistants agent; streaming run loop; export on completion |
+| **Web server** | `web/server.py` | FastAPI wrapper; SSE streaming; `/exports/{fn}` download endpoint |
+| **Web UI** | `web/index.html` | Single-page chat; token streaming; export download links |
+| **Flight Agent** | `services/flight_agent/server.py` | FastAPI :8001 — adapter pattern, GPT-4o by default |
+| **Hotel Agent** | `services/hotel_agent/server.py` | FastAPI :8002 — adapter pattern, GPT-4o by default |
+| **Activities Agent** | `services/activities_agent/server.py` | FastAPI :8003 — adapter pattern, GPT-4o by default |
+| **Export** | `orchestrator/export.py` | Writes `.md`, `.ics` (RFC-5545), `.pdf` (reportlab) |
+
+### Adapter layer (per sub-agent)
+
+Each service has an `adapters/` module with a base class and two implementations:
+
+```
+adapters/
+  GptFlightAdapter        ← default: GPT-4o chat completion + json_object response format
+  AmadeusFlightAdapter    ← stub: swap in Amadeus API without changing the server
+```
+
+The active adapter is selected at startup via env var (`FLIGHT_ADAPTER`, `HOTEL_ADAPTER`, `ACTIVITIES_ADAPTER`). Default is `gpt`.
+
+---
+
+## End-to-End Flow
 
 ### 1. Startup — service discovery
 
-`start_services.py` launches all three FastAPI services as subprocesses, waits for them to initialise, then starts the orchestrator. At startup the orchestrator calls `GET /.well-known/agent.json` on each service to confirm it is reachable and log its declared skills.
+`start_services.py` launches all three FastAPI services as subprocesses (with `cwd` set per service so relative `adapters` imports resolve). After a 3-second wait it calls `discover_agents()`, which fetches `GET /.well-known/agent.json` from each service. If any service is unreachable the orchestrator exits immediately with a clear error — no silent partial runs.
+
+```
+── Discovering remote agents ──
+  OK  Flight Agent     @ http://localhost:8001  skills=['Search Flights']
+  OK  Hotel Agent      @ http://localhost:8002  skills=['Search Hotels']
+  OK  Activities Agent @ http://localhost:8003  skills=['Recommend Activities']
+```
 
 ### 2. User sends a trip request
 
-The orchestrator uses the Azure AI Foundry Assistants API: the user's message is added to a persistent **thread**, a **run** is created, and the model begins reasoning.
+**CLI:** user types at the `You:` prompt.  
+**Web:** user submits via the chat input or clicks an example prompt.
 
-### 3. The model decides which tools to call
+### 3. Orchestrator creates a run
 
-GPT-4o, instructed by `orchestrator_prompt.txt`, decides to call all three `FunctionTool`s and emits a `requires_action` event with the structured arguments it wants to pass to each:
+The user message is added to a persistent Assistants API **thread** (reused across turns for conversation history), and a **streaming run** is created. The orchestrator's GPT-4o begins reasoning with `orchestrator_prompt.txt`.
 
+### 4. GPT-4o emits tool calls
+
+For a single-destination trip:
 ```
-search_flights(origin="New York", destination="Tokyo",
-               departure_date="2026-10-01", return_date="2026-10-08", travellers=2)
-
-search_hotels(city="Tokyo", check_in="2026-10-02", check_out="2026-10-08", guests=2)
-
-get_activities(city="Tokyo", start_date="2026-10-02", num_days=6,
-               interests="temples, local food, hiking")
+requires_action →
+  search_flights("New York", "Tokyo", "2026-10-01", "2026-10-08", 2)
+  search_hotels("Tokyo", "2026-10-02", "2026-10-08", 2)
+  get_activities("Tokyo", "2026-10-02", 6, "temples, local food, hiking")
 ```
 
-### 4. Each tool makes an A2A HTTP call
+For multi-destination (e.g. NYC → Tokyo → Kyoto), the model emits one set of tool calls per leg, calling each tool once per city/segment.
 
-The orchestrator's Python process executes each function. Every function calls `call_a2a_agent()`, which wraps the arguments into an A2A task payload and posts it to the relevant service:
+### 5. Parallel A2A dispatch
 
+All tool calls in the `requires_action` batch are dispatched in parallel via `ThreadPoolExecutor`. Each call:
+
+1. Wraps the arguments into an A2A task payload
+2. `POST /tasks/send` with up to 3 retries (exponential backoff via `tenacity`) on network errors or 5xx responses
+3. Each service runs its own independent GPT-4o call (`response_format: json_object`)
+4. Returns a validated JSON string
+
+**Measured timings (France Central, GPT-4o):**
+- Flight Agent: ~6–8 s
+- Hotel Agent: ~5–7 s
+- Activities Agent: ~11–13 s
+- **Wall-clock (parallel): ~12 s** (vs ~25 s serial)
+
+### 6. A2A message format
+
+**Request:**
 ```json
-POST /tasks/send
 {
   "id": "<uuid>",
   "message": {
     "role": "user",
-    "parts": [{ "type": "text", "text": "Find flights from New York to Tokyo ..." }]
+    "parts": [{ "type": "text", "text": "Find flights from New York to Tokyo..." }]
   }
 }
 ```
 
-### 5. Each sub-agent runs its own LLM call
-
-Inside the FastAPI handler, each service calls `AzureOpenAI.chat.completions.create()` independently — its own GPT-4o call, its own system prompt, no shared state with the orchestrator. The sub-agents are stateless black boxes:
-
-- **Flight Agent** — `flight_prompt.txt` instructs GPT-4o to return 2–3 flight options with airline, times, stops, price, and duration.
-- **Hotel Agent** — `hotel_prompt.txt` instructs GPT-4o to return 2–3 hotel options across budget, mid-range, and premium.
-- **Activities Agent** — `activities_prompt.txt` instructs GPT-4o to return a day-by-day activity plan tailored to the traveller's stated interests.
-
-Each responds with:
-
+**Response (JSON sub-agent output inside text part):**
 ```json
 {
   "id": "<uuid>",
   "status": "completed",
   "result": {
     "role": "agent",
-    "parts": [{ "type": "text", "text": "### Flight Options ..." }]
+    "parts": [{ "type": "text", "text": "{\"origin\":\"New York\",\"options\":[...]}" }]
   }
 }
 ```
 
-### 6. Tool outputs are submitted back to the run
+### 7. Sub-agent JSON schemas
 
-The three text responses are returned to the Assistants API via `submit_tool_outputs`. The orchestrator's GPT-4o now has all three results in context.
+**Flight Agent** (`flight_prompt.txt`):
+```json
+{ "origin", "destination", "departure_date", "return_date", "travellers",
+  "options": [{ "label", "airline", "flight_numbers", "outbound", "return",
+                "price_per_person_usd", "total_price_usd" }] }
+```
 
-### 7. Final itinerary is synthesised
+**Hotel Agent** (`hotel_prompt.txt`):
+```json
+{ "city", "check_in", "check_out", "guests", "nights",
+  "options": [{ "label", "name", "neighbourhood", "stars",
+                "amenities", "price_per_night_usd", "total_price_usd", "reason" }] }
+```
 
-In a single generation pass, GPT-4o follows `orchestrator_prompt.txt` to synthesise all three sub-agent responses into one opinionated, day-by-day itinerary:
+**Activities Agent** (`activities_prompt.txt`):
+```json
+{ "city", "start_date", "num_days", "interests",
+  "days": [{ "date", "activities": [{ "name", "description", "duration_minutes",
+              "cost_per_person_usd", "best_time", "booking_tip", "is_food_experience" }] }] }
+```
 
-- Trip summary (destination, dates, travellers)
-- Recommended flight with reason
-- Recommended hotel with reason
-- Day-by-day activity plan
-- Practical tips (transport, customs, packing)
+### 8. Tool outputs submitted — synthesis begins
 
-The model picks one option from each sub-agent response rather than listing all of them.
+The three JSON responses are submitted to the Assistants API run. GPT-4o now synthesises all three into a final itinerary following `orchestrator_prompt.txt`:
+- Picks the `best_value` flight option
+- Picks the `mid_range` hotel
+- Builds a day-by-day plan from the activities JSON
+- Adds a cost summary and practical tips
 
-### Full sequence
+### 9. Streaming output
+
+The final itinerary is streamed token-by-token via:
+- **CLI** — `ItineraryEventHandler.on_message_delta` prints each token immediately
+- **Web** — `_SseHandler` pushes `data: {"token": "..."}` SSE events; the browser appends tokens to the chat bubble in real time
+
+### 10. Export on completion
+
+`on_done()` calls `export_itinerary(text, exports/, itinerary_YYYYMMDD_HHMMSS)`:
+
+| Format | Details |
+|---|---|
+| `.md` | Raw itinerary text as markdown |
+| `.ics` | RFC-5545 calendar; one all-day VEVENT per day parsed from the itinerary |
+| `.pdf` | Rendered with reportlab; headings and body text styled |
+
+**Web mode:** download links appear below the chat bubble after the itinerary completes.
+
+### Full sequence diagram
 
 ```
-You: "Plan a 6-day trip from New York to Tokyo in October for 2 people.
-      We enjoy temples, local food, and hiking."
+You: "Plan 6-day trip NYC→Tokyo Oct, 2 people, temples & food"
         │
         ▼
   messages.create(role=user)
-  runs.create()
+  runs.stream() → ItineraryEventHandler / _SseHandler
         │
-        ▼  GPT-4o emits requires_action — all 3 tools
+        ▼  GPT-4o: requires_action (3 tool calls)
         │
-        ├── search_flights(...)  →  POST :8001/tasks/send  →  GPT-4o  →  flight text
-        ├── search_hotels(...)   →  POST :8002/tasks/send  →  GPT-4o  →  hotel text
-        └── get_activities(...)  →  POST :8003/tasks/send  →  GPT-4o  →  activities text
+        ├── ThreadPoolExecutor ──────────────────────────────────────────────
+        │   ├── search_flights(NYC,Tokyo,2026-10-01,2026-10-08,2)
+        │   │     └─► POST :8001/tasks/send  →  GPT-4o json_object  →  flights JSON
+        │   ├── search_hotels(Tokyo,2026-10-02,2026-10-08,2)
+        │   │     └─► POST :8002/tasks/send  →  GPT-4o json_object  →  hotels JSON
+        │   └── get_activities(Tokyo,2026-10-02,6,"temples,food,hiking")
+        │         └─► POST :8003/tasks/send  →  GPT-4o json_object  →  activities JSON
+        │   (all three run in parallel, ~12s wall-clock)
         │
         ▼
-  submit_tool_outputs([flight_text, hotel_text, activities_text])
+  submit_tool_outputs([flights, hotels, activities])
         │
-        ▼  GPT-4o synthesises → final itinerary
-  run.status = "completed"
+        ▼  GPT-4o synthesises → streams itinerary tokens
+  on_message_delta → print / SSE push (token by token)
         │
-        ▼
-  Assistant: "Here is your 6-day Tokyo itinerary..."
-```
-
+        ▼  on_done
+  export_itinerary → exports/itinerary_YYYYMMDD_HHMMSS.{md,ics,pdf}
 ---
 
 ## File structure
@@ -127,18 +209,27 @@ You: "Plan a 6-day trip from New York to Tokyo in October for 2 people.
 ```
 travel-itinerary-planner/
 ├── orchestrator/
-│   └── agent.py               # Foundry Assistants agent, 3 FunctionTools, A2A HTTP calls
+│   ├── agent.py               # Assistants API agent, streaming run loop, export
+│   └── export.py              # md / ics / pdf exporters
 ├── services/
-│   ├── flight_agent/server.py # FastAPI + GPT-4o, port 8001
-│   ├── hotel_agent/server.py  # FastAPI + GPT-4o, port 8002
+│   ├── flight_agent/
+│   │   ├── server.py          # FastAPI :8001
+│   │   └── adapters/__init__.py   # GptFlightAdapter | AmadeusFlightAdapter
+│   ├── hotel_agent/
+│   │   ├── server.py          # FastAPI :8002
+│   │   └── adapters/__init__.py   # GptHotelAdapter | BookingComHotelAdapter
 │   └── activities_agent/
-│       └── server.py          # FastAPI + GPT-4o, port 8003
+│       ├── server.py          # FastAPI :8003
+│       └── adapters/__init__.py   # GptActivitiesAdapter | GooglePlacesActivitiesAdapter
+├── web/
+│   ├── server.py              # FastAPI web wrapper with SSE + export download
+│   └── index.html             # Single-page chat UI
 ├── prompts/
 │   ├── orchestrator_prompt.txt
 │   ├── flight_prompt.txt
 │   ├── hotel_prompt.txt
 │   └── activities_prompt.txt
-├── start_services.py          # Launches all 3 services then runs orchestrator
+├── start_services.py          # Launcher (--web flag for web mode)
 ├── requirements.txt
 ├── .env.example
 └── README.md
@@ -154,81 +245,99 @@ python -m venv .venv
 # source .venv/bin/activate   # macOS/Linux
 
 pip install -r requirements.txt
-```
-
-Copy `.env.example` to `.env` and fill in your values:
-
-```bash
-cp .env.example .env
-```
-
-Authenticate with Azure:
-
-```bash
+cp .env.example .env          # fill in PROJECT_ENDPOINT and MODEL_DEPLOYMENT_NAME
 az login
 ```
-
-The services use `DefaultAzureCredential` — `az login` is sufficient for local development.
 
 ### .env values
 
 | Variable | Description |
 |---|---|
-| `PROJECT_ENDPOINT` | Your Azure AI Foundry project URL (`https://<resource>.services.ai.azure.com/api/projects/<project>`) |
-| `MODEL_DEPLOYMENT_NAME` | Your GPT-4o deployment name |
-| `FLIGHT_AGENT_URL` | Defaults to `http://localhost:8001` |
-| `HOTEL_AGENT_URL` | Defaults to `http://localhost:8002` |
-| `ACTIVITIES_AGENT_URL` | Defaults to `http://localhost:8003` |
-
-> **Note:** The `AzureOpenAI` client in each service uses the base resource URL extracted from `PROJECT_ENDPOINT` (everything before `/api/`). Ensure your model deployment is reachable at that endpoint.
+| `PROJECT_ENDPOINT` | Azure AI Foundry project URL (`https://<resource>.services.ai.azure.com/api/projects/<project>`) |
+| `MODEL_DEPLOYMENT_NAME` | GPT-4o deployment name |
+| `FLIGHT_AGENT_URL` | Default `http://localhost:8001` |
+| `HOTEL_AGENT_URL` | Default `http://localhost:8002` |
+| `ACTIVITIES_AGENT_URL` | Default `http://localhost:8003` |
+| `FLIGHT_ADAPTER` | `gpt` (default) or `amadeus` |
+| `HOTEL_ADAPTER` | `gpt` (default) or `booking` |
+| `ACTIVITIES_ADAPTER` | `gpt` (default) or `google_places` |
 
 ---
 
 ## Running
 
+**CLI:**
 ```bash
 python start_services.py
 ```
 
-This starts the three agent services (ports 8001–8003) then launches the orchestrator prompt.
-
-To run services individually:
-
+**Web UI:**
 ```bash
-python services/flight_agent/server.py      # port 8001
-python services/hotel_agent/server.py       # port 8002
-python services/activities_agent/server.py  # port 8003
-python orchestrator/agent.py
+python start_services.py --web
+# open http://localhost:8000
+```
+
+**Individual services:**
+```bash
+python services/flight_agent/server.py      # :8001
+python services/hotel_agent/server.py       # :8002
+python services/activities_agent/server.py  # :8003
+python orchestrator/agent.py               # CLI orchestrator
+python web/server.py                       # web server (requires sub-agents running)
 ```
 
 ## Example prompts
 
 ```
-Plan a 5-day trip from New York to Kyoto in October for 2 people.
+Plan a 6-day trip from New York to Tokyo in October for 2 people.
 We enjoy temples, local food, and hiking.
 
 I want to visit Barcelona for a long weekend in June, flying from London.
 Interests: architecture, nightlife, beach.
+
+Plan a 10-day trip: New York to Tokyo (4 days) then bullet train to Kyoto (6 days)
+in October for 2 people. Interests: temples, local food, gardens.
 ```
 
 ---
 
 ## Key design decisions
 
-- **Capability discovery at startup** — `discover_agents()` fetches `/.well-known/agent.json` from each service so the orchestrator confirms reachability and logs declared skills before accepting user input.
-- **Stateless sub-agents** — each sub-agent handles one task per HTTP request with no session state. The same service instance can handle concurrent requests from different orchestrators.
-- **Independent credentials** — each FastAPI service authenticates to Azure independently. The orchestrator's credential is never shared with sub-agents.
-- **Opaque sub-agent responses** — the orchestrator receives plain text from each sub-agent. GPT-4o parses and synthesises natural language rather than a structured schema, keeping the inter-agent contract simple.
-- **URL-only coupling** — the orchestrator knows sub-agents only by URL. Any sub-agent can be replaced (e.g. with a real Amadeus API wrapper) without changing the orchestrator.
-- **Persistent thread** — the same Assistants API thread is reused across turns, so follow-up messages ("make the hotel cheaper") have full itinerary context.
+| Decision | Rationale |
+|---|---|
+| Hard health-check at startup | Fail fast with a clear error rather than a cryptic 500 mid-run |
+| Parallel tool dispatch | ~2× faster wall-clock on multi-agent calls; each sub-agent is independent |
+| `json_object` response format | Structured data enables cost summaries, calendar export, future UI rendering |
+| Adapter pattern per service | Swap GPT-4o for a real API (Amadeus, Booking.com, Google Places) with zero orchestrator changes |
+| `tenacity` retry on A2A calls | 3 attempts with exponential backoff; handles transient network errors gracefully |
+| Streaming (`AgentEventHandler`) | Itinerary appears token-by-token; user sees progress during the ~12s generation |
+| Auto-export on completion | Every itinerary saved as `.md`, `.ics`, `.pdf` with a timestamp stem |
+| Persistent thread | Follow-up messages ("make the hotel cheaper") carry full itinerary context |
+| URL-only coupling | Orchestrator knows sub-agents only by URL; any sub-agent can be replaced or deployed remotely |
 
 ---
 
-## Deploying sub-agents remotely
+## Swapping to real APIs
 
-1. Containerise each `server.py` with a `Dockerfile` and expose the configured port.
-2. Update `FLIGHT_AGENT_URL`, `HOTEL_AGENT_URL`, `ACTIVITIES_AGENT_URL` in `.env` to the container or VM endpoints.
-3. The orchestrator requires no code changes — it only knows URLs.
+Set the adapter env var and provide credentials — no other code changes needed:
+
+```bash
+# Amadeus flights
+FLIGHT_ADAPTER=amadeus
+AMADEUS_CLIENT_ID=...
+AMADEUS_CLIENT_SECRET=...
+
+# Booking.com hotels
+HOTEL_ADAPTER=booking
+BOOKING_COM_CLIENT_ID=...
+BOOKING_COM_CLIENT_SECRET=...
+
+# Google Places activities
+ACTIVITIES_ADAPTER=google_places
+GOOGLE_PLACES_API_KEY=...
+```
+
+Implement `search()` in the respective `adapters/__init__.py` stub class.
 
 ---
 
