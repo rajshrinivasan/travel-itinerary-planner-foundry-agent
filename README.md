@@ -8,7 +8,7 @@ A multi-agent system that plans complete trips — flights, hotels, and activiti
 User prompt
     │
     ▼
-Orchestrator (Azure AI Foundry — Assistants API + streaming)
+Orchestrator (Azure AI Foundry — Responses API + streaming)
     │  FunctionTool: search_flights   ──► Flight Agent     :8001  (FastAPI + GPT-4o)
     │  FunctionTool: search_hotels    ──► Hotel Agent      :8002  (FastAPI + GPT-4o)
     └  FunctionTool: get_activities   ──► Activities Agent :8003  (FastAPI + GPT-4o)
@@ -29,7 +29,7 @@ Interfaces:
 | Component | File | Role |
 |---|---|---|
 | **Launcher** | `start_services.py` | Spawns 3 service subprocesses; starts CLI or web UI in foreground |
-| **Orchestrator CLI** | `orchestrator/agent.py` | Foundry Assistants agent; streaming run loop; export on completion |
+| **Orchestrator CLI** | `orchestrator/agent.py` | Responses API streaming run loop; parallel tool dispatch; export on completion |
 | **Web server** | `web/server.py` | FastAPI wrapper; SSE streaming; `/exports/{fn}` download endpoint |
 | **Web UI** | `web/index.html` | Single-page chat; token streaming; export download links |
 | **Flight Agent** | `services/flight_agent/server.py` | FastAPI :8001 — adapter pattern, GPT-4o by default |
@@ -53,12 +53,14 @@ The active adapter is selected at startup via env var (`FLIGHT_ADAPTER`, `HOTEL_
 
 ## End-to-End Flow
 
+Walk-through for: *"Plan a 6-day trip from New York to Tokyo in October for 2 people. We enjoy temples, local food, and hiking."*
+
 ### 1. Startup — service discovery
 
-`start_services.py` launches all three FastAPI services as subprocesses (with `cwd` set per service so relative `adapters` imports resolve). After a 3-second wait it calls `discover_agents()`, which fetches `GET /.well-known/agent.json` from each service. If any service is unreachable the orchestrator exits immediately with a clear error — no silent partial runs.
+`start_services.py` launches all three FastAPI services as subprocesses (with `cwd` set per service so relative `adapters` imports resolve). After a 3-second wait it calls `discover_agents()`, which fetches `GET /.well-known/agent.json` from each service. If any service is unreachable the orchestrator exits immediately — no silent partial runs.
 
 ```
-── Discovering remote agents ──
+-- Discovering remote agents --
   OK  Flight Agent     @ http://localhost:8001  skills=['Search Flights']
   OK  Hotel Agent      @ http://localhost:8002  skills=['Search Hotels']
   OK  Activities Agent @ http://localhost:8003  skills=['Recommend Activities']
@@ -67,31 +69,32 @@ The active adapter is selected at startup via env var (`FLIGHT_ADAPTER`, `HOTEL_
 ### 2. User sends a trip request
 
 **CLI:** user types at the `You:` prompt.  
-**Web:** user submits via the chat input or clicks an example prompt.
+**Web:** user submits via the chat input (`POST /chat`); FastAPI returns a `StreamingResponse` with `media_type="text/event-stream"` and the browser opens an `EventSource` connection that stays open to receive tokens as they arrive.
 
-### 3. Orchestrator creates a run
+### 3. First Responses API call
 
-The user message is added to a persistent Assistants API **thread** (reused across turns for conversation history), and a **streaming run** is created. The orchestrator's GPT-4o begins reasoning with `orchestrator_prompt.txt`.
+The user message is appended to the in-memory conversation history and passed to `client.responses.stream(model=..., instructions=SYSTEM_PROMPT, input=history, tools=TOOLS)`. The Responses API is **stateless** — the full history is sent on every call; `previous_response_id` is used to chain turns without re-sending content. GPT-4o begins reasoning with `orchestrator_prompt.txt`.
 
 ### 4. GPT-4o emits tool calls
 
+Rather than hallucinating prices, the model decides to call all three tools. The stream emits `ResponseOutputItemDoneEvent` events with `item.type == "function_call"` — one per tool. Each item is a `ResponseFunctionToolCall` with `.call_id`, `.name`, and `.arguments` fully assembled.
+
 For a single-destination trip:
 ```
-requires_action →
-  search_flights("New York", "Tokyo", "2026-10-01", "2026-10-08", 2)
-  search_hotels("Tokyo", "2026-10-02", "2026-10-08", 2)
-  get_activities("Tokyo", "2026-10-02", 6, "temples, local food, hiking")
+ResponseOutputItemDoneEvent → search_flights("New York", "Tokyo", "2026-10-01", "2026-10-07", 2)
+ResponseOutputItemDoneEvent → search_hotels("Tokyo", "2026-10-01", "2026-10-07", 2)
+ResponseOutputItemDoneEvent → get_activities("Tokyo", "2026-10-01", 6, "temples, local food, hiking")
 ```
 
-For multi-destination (e.g. NYC → Tokyo → Kyoto), the model emits one set of tool calls per leg, calling each tool once per city/segment.
+For multi-destination (e.g. NYC → Tokyo → Kyoto), the model emits one set of tool calls per city/leg.
 
 ### 5. Parallel A2A dispatch
 
-All tool calls in the `requires_action` batch are dispatched in parallel via `ThreadPoolExecutor`. Each call:
+All tool calls are dispatched simultaneously via `ThreadPoolExecutor`. Each call:
 
 1. Wraps the arguments into an A2A task payload
 2. `POST /tasks/send` with up to 3 retries (exponential backoff via `tenacity`) on network errors or 5xx responses
-3. Each service runs its own independent GPT-4o call (`response_format: json_object`)
+3. The sub-agent runs its own GPT-4o call with `response_format: json_object` and a specialist system prompt
 4. Returns a validated JSON string
 
 **Measured timings (France Central, GPT-4o):**
@@ -102,7 +105,7 @@ All tool calls in the `requires_action` batch are dispatched in parallel via `Th
 
 ### 6. A2A message format
 
-**Request:**
+**Request** (`POST /tasks/send`):
 ```json
 {
   "id": "<uuid>",
@@ -113,7 +116,7 @@ All tool calls in the `requires_action` batch are dispatched in parallel via `Th
 }
 ```
 
-**Response (JSON sub-agent output inside text part):**
+**Response:**
 ```json
 {
   "id": "<uuid>",
@@ -148,23 +151,24 @@ All tool calls in the `requires_action` batch are dispatched in parallel via `Th
               "cost_per_person_usd", "best_time", "booking_tip", "is_food_experience" }] }] }
 ```
 
-### 8. Tool outputs submitted — synthesis begins
+### 8. Second Responses API call — synthesis
 
-The three JSON responses are submitted to the Assistants API run. GPT-4o now synthesises all three into a final itinerary following `orchestrator_prompt.txt`:
+The three JSON blobs are appended to `input_messages` as `function_call_output` entries and `client.responses.stream` is called again. GPT-4o now synthesises all three into a final itinerary following `orchestrator_prompt.txt`:
 - Picks the `best_value` flight option
 - Picks the `mid_range` hotel
 - Builds a day-by-day plan from the activities JSON
-- Adds a cost summary and practical tips
+- Adds a cost summary drawn from the numeric price fields
+- Adds practical tips
 
 ### 9. Streaming output
 
-The final itinerary is streamed token-by-token via:
-- **CLI** — `ItineraryEventHandler.on_message_delta` prints each token immediately
-- **Web** — `_SseHandler` pushes `data: {"token": "..."}` SSE events; the browser appends tokens to the chat bubble in real time
+`ResponseTextDeltaEvent` fires for each token. The assembled itinerary is streamed in real time:
+- **CLI** — each token printed immediately via `print(event.delta, end="", flush=True)`
+- **Web** — `_sse_generate` yields `data: {"token": "..."}` events; the browser's `EventSource` handler appends each token to the chat bubble as it arrives
 
 ### 10. Export on completion
 
-`on_done()` calls `export_itinerary(text, exports/, itinerary_YYYYMMDD_HHMMSS)`:
+Once no further tool calls are requested, `export_itinerary(text, exports/, itinerary_YYYYMMDD_HHMMSS)` runs:
 
 | Format | Details |
 |---|---|
@@ -172,36 +176,43 @@ The final itinerary is streamed token-by-token via:
 | `.ics` | RFC-5545 calendar; one all-day VEVENT per day parsed from the itinerary |
 | `.pdf` | Rendered with reportlab; headings and body text styled |
 
-**Web mode:** download links appear below the chat bubble after the itinerary completes.
+**Web mode:** the server yields `data: {"exports": ["itinerary_....md", ...]}` followed by `data: [DONE]`. Download links appear below the chat bubble; each hits `GET /exports/{filename}`.
 
 ### Full sequence diagram
 
 ```
-You: "Plan 6-day trip NYC→Tokyo Oct, 2 people, temples & food"
-        │
-        ▼
-  messages.create(role=user)
-  runs.stream() → ItineraryEventHandler / _SseHandler
-        │
-        ▼  GPT-4o: requires_action (3 tool calls)
-        │
-        ├── ThreadPoolExecutor ──────────────────────────────────────────────
-        │   ├── search_flights(NYC,Tokyo,2026-10-01,2026-10-08,2)
-        │   │     └─► POST :8001/tasks/send  →  GPT-4o json_object  →  flights JSON
-        │   ├── search_hotels(Tokyo,2026-10-02,2026-10-08,2)
-        │   │     └─► POST :8002/tasks/send  →  GPT-4o json_object  →  hotels JSON
-        │   └── get_activities(Tokyo,2026-10-02,6,"temples,food,hiking")
-        │         └─► POST :8003/tasks/send  →  GPT-4o json_object  →  activities JSON
-        │   (all three run in parallel, ~12s wall-clock)
-        │
-        ▼
-  submit_tool_outputs([flights, hotels, activities])
-        │
-        ▼  GPT-4o synthesises → streams itinerary tokens
-  on_message_delta → print / SSE push (token by token)
-        │
-        ▼  on_done
-  export_itinerary → exports/itinerary_YYYYMMDD_HHMMSS.{md,ics,pdf}
+You: "Plan 6-day trip NYC to Tokyo, Oct, 2 people, temples & food"
+        |
+        v
+  Web: POST /chat  ->  StreamingResponse (text/event-stream)
+  CLI: run_turn()
+        |
+        v
+  client.responses.stream(instructions=SYSTEM_PROMPT, input=history, tools=TOOLS)
+        |
+        v  GPT-4o reasons -> emits ResponseOutputItemDoneEvent (function_call) x3
+        |
+        +-- ThreadPoolExecutor (parallel) ------------------------------------+
+        |   +-- search_flights(NYC, Tokyo, 2026-10-01, 2026-10-07, 2)        |
+        |   |     POST :8001/tasks/send -> GPT-4o json_object -> flights JSON |
+        |   +-- search_hotels(Tokyo, 2026-10-01, 2026-10-07, 2)              |
+        |   |     POST :8002/tasks/send -> GPT-4o json_object -> hotels JSON  |
+        |   +-- get_activities(Tokyo, 2026-10-01, 6, "temples,food,hiking")  |
+        |         POST :8003/tasks/send -> GPT-4o json_object -> activities JSON
+        +--------------------------------------------------------------------+
+        |  (~12s wall-clock, dominated by slowest agent)
+        v
+  input_messages += [function_call_output x3]
+  client.responses.stream(...) called again
+        |
+        v  GPT-4o synthesises -> ResponseTextDeltaEvent tokens
+  CLI: print token    /   Web: yield data: {"token": "..."}
+        |
+        v  stream ends, no more tool calls
+  export_itinerary() -> exports/itinerary_YYYYMMDD_HHMMSS.{md,ics,pdf}
+  Web: yield data: {"exports": [...]}  then  data: [DONE]
+```
+
 ---
 
 ## File structure
@@ -209,7 +220,7 @@ You: "Plan 6-day trip NYC→Tokyo Oct, 2 people, temples & food"
 ```
 travel-itinerary-planner/
 ├── orchestrator/
-│   ├── agent.py               # Assistants API agent, streaming run loop, export
+│   ├── agent.py               # Responses API streaming run loop, parallel dispatch, export
 │   └── export.py              # md / ics / pdf exporters
 ├── services/
 │   ├── flight_agent/
@@ -310,9 +321,9 @@ in October for 2 people. Interests: temples, local food, gardens.
 | `json_object` response format | Structured data enables cost summaries, calendar export, future UI rendering |
 | Adapter pattern per service | Swap GPT-4o for a real API (Amadeus, Booking.com, Google Places) with zero orchestrator changes |
 | `tenacity` retry on A2A calls | 3 attempts with exponential backoff; handles transient network errors gracefully |
-| Streaming (`AgentEventHandler`) | Itinerary appears token-by-token; user sees progress during the ~12s generation |
+| Streaming (Responses API) | Itinerary appears token-by-token via `ResponseTextDeltaEvent`; user sees progress during the ~12s generation |
 | Auto-export on completion | Every itinerary saved as `.md`, `.ics`, `.pdf` with a timestamp stem |
-| Persistent thread | Follow-up messages ("make the hotel cheaper") carry full itinerary context |
+| Stateless Responses API + history | Full conversation history passed on each call; `previous_response_id` chains turns efficiently |
 | URL-only coupling | Orchestrator knows sub-agents only by URL; any sub-agent can be replaced or deployed remotely |
 
 ---
