@@ -1,0 +1,8 @@
+azure-ai-projects==2.0.0b1
+azure-identity
+openai
+python-dotenv
+fastapi
+uvicorn[standard]
+httpx
+pydantic
