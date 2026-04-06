@@ -6,6 +6,9 @@
 venv/
 env/
 
+# Practice exercises (local only)
+exercises/
+
 # Temporary output (diagrams, reports)
 tmp/
 
